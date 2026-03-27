@@ -1,0 +1,240 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "id": "telegram-trigger",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1,
+      "position": [460, 240]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.message.photo ? true : ($json.message.voice ? true : false) }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "check-media",
+      "name": "Tiene Foto/Audio?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [680, 240]
+    },
+    {
+      "parameters": {
+        "fileId": "={{ ($json.message.photo ? $json.message.photo[$json.message.photo.length - 1].file_id : null) || ($json.message.voice ? $json.message.voice.file_id : null) }}",
+        "download": true,
+        "additionalFields": {}
+      },
+      "id": "get-file",
+      "name": "Descargar Archivo",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [900, 140]
+    },
+    {
+      "parameters": {
+        "jsCode": "const binaryData = items[0].binary.data;\nreturn {\n  json: {\n    base64: binaryData.data,\n    mimeType: binaryData.mimeType,\n    caption: $('Telegram Trigger').item.json.message.caption || \"\"\n  }\n};"
+      },
+      "id": "convert-base64",
+      "name": "Convertir Base64",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 140]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Unificamos la entrada para Gemini (Texto o Multimedia)\nconst input = items[0].json;\nconst tieneMedia = input.base64 ? true : false;\n\nlet textoUsuario = \"\";\n\nif (tieneMedia) {\n    if (input.mimeType && input.mimeType.includes('audio')) {\n        textoUsuario = \"AUDIO DEL USUARIO (Analiza el gasto mencionado)\";\n    } else {\n        textoUsuario = input.caption || \"Foto de ticket/comprobante\";\n    }\n} else {\n    textoUsuario = input.message.text;\n}\n\nconst prompt = `Actúa como mi contador personal.\nAnaliza este input (Texto, Audio o Foto de ticket) y extrae los datos del gasto.\n\nINPUT USUARIO: \"${textoUsuario}\"\n\nTU TAREA: Genera un JSON estricto con:\n- \"item\": Qué se compró (breve).\n- \"categoria\": Elige una (Supermercado, Transporte, Servicios, Ocio, Salud, Varios).\n- \"monto\": El número (sin signos).\n\nSi no encuentras un gasto claro, devuelve monto 0.`;\n\nconst parts = [{ text: prompt }];\n\nif (tieneMedia) {\n    parts.push({\n        inline_data: {\n            mime_type: input.mimeType,\n            data: input.base64\n        }\n    });\n}\n\nreturn { json: { geminiBody: { contents: [{ parts: parts }] } } };"
+      },
+      "id": "prepare-gemini",
+      "name": "Preparar Datos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 240]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=TU_API_KEY",
+        "sendBody": true,
+        "contentType": "json",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "contents",
+              "value": "={{ $json.geminiBody.contents }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "gemini-api",
+      "name": "Gemini Finanzas",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1560, 240]
+    },
+    {
+      "parameters": {
+        "jsCode": "const text = $input.first().json.candidates[0].content.parts[0].text;\nconst jsonMatch = text.match(/\\{([\\s\\S]*)\\}/);\nreturn JSON.parse(jsonMatch ? jsonMatch[0] : '{}');"
+      },
+      "id": "clean-json",
+      "name": "Limpiar JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 240]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "TU_SHEET_ID",
+          "mode": "list"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Gastos",
+          "mode": "list"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Fecha": "={{ $now.setZone('America/Argentina/Buenos_Aires').format('yyyy-MM-dd') }}",
+            "Item": "={{ $json.item }}",
+            "Categoria": "={{ $json.categoria }}",
+            "Monto": "={{ $json.monto }}",
+            "Comprobante": "={{ $('Telegram Trigger').item.json.message.photo ? 'FOTO' : ($('Telegram Trigger').item.json.message.voice ? 'AUDIO' : 'TEXTO') }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "save-sheets",
+      "name": "Guardar en Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2000, 240]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "text": "=💸 **Gasto Registrado**\n📝 {{ $json.item }}\n💰 ${{ $json.monto }}\n📂 {{ $json.categoria }}",
+        "additionalFields": {
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "reply-telegram",
+      "name": "Responder Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [2220, 240]
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Tiene Foto/Audio?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tiene Foto/Audio?": {
+      "main": [
+        [
+          {
+            "node": "Descargar Archivo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Preparar Datos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Descargar Archivo": {
+      "main": [
+        [
+          {
+            "node": "Convertir Base64",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Convertir Base64": {
+      "main": [
+        [
+          {
+            "node": "Preparar Datos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar Datos": {
+      "main": [
+        [
+          {
+            "node": "Gemini Finanzas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Finanzas": {
+      "main": [
+        [
+          {
+            "node": "Limpiar JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Limpiar JSON": {
+      "main": [
+        [
+          {
+            "node": "Guardar en Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guardar en Sheets": {
+      "main": [
+        [
+          {
+            "node": "Responder Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
